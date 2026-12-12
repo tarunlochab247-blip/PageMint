@@ -1,0 +1,12 @@
+<resources>
+    <string name="scan_name">Scan %1$s</string>
+    <string name="app_name">PageMint</string>
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#007761</item>
+        <item name="android:windowBackground">#F7F8F5</item>
+        <item name="android:statusBarColor">#F7F8F5</item>
+        <item name="android:navigationBarColor">#F7F8F5</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>
