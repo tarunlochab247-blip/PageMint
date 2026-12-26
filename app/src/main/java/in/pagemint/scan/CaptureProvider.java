@@ -9,7 +9,7 @@ import java.io.*;
 
 /** The system camera receives a temporary grant for just one random capture file. */
 public final class CaptureProvider extends ContentProvider {
-    static final String AUTH = "in.pagemint.scan.capture";
+    static final String AUTH = BuildConfig.APPLICATION_ID + ".capture";
     static Uri uri(String name) { return Uri.parse("content://" + AUTH + "/" + name); }
     static File file(Context c, String name) {
         if (name == null || !name.matches("[0-9a-f-]{36}\\.jpg")) throw new SecurityException();

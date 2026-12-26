@@ -18,13 +18,14 @@ import java.util.function.Consumer;
 
 public final class MainActivity extends Screen {
     private static final int CAMERA=41, PICK=42, CREATE=43;
-    private static final int HOME=0, REVIEW=1, CROP=2, ZOOM=3;
+    private static final int HOME=0, REVIEW=1, CROP=2, ZOOM=3, SEARCH=4;
     private static final int GRANTS=Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
     private final ArrayList<Page> pages=new ArrayList<>();
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private SharedPreferences state;
     private List<History> recent;
     private int current,screen,replace=-1;
+    private Runnable unregisterBack;
     private volatile int generation;
     private String pending, exportName;
     private View blocker;
@@ -36,6 +37,9 @@ public final class MainActivity extends Screen {
         super.onCreate(saved);
         state=getSharedPreferences("scanner",MODE_PRIVATE);
         recent=History.read(state);
+        boolean systemNight=(getResources().getConfiguration().uiMode
+                & android.content.res.Configuration.UI_MODE_NIGHT_MASK)==android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        palette(state.getBoolean("dark",systemNight));
         setUp();
         try {
             JSONArray a=new JSONArray(state.getString("draft","[]"));
@@ -62,12 +66,27 @@ public final class MainActivity extends Screen {
         out.putInt("screen",screen);
     }
     @Override protected void onDestroy() {
+        if(unregisterBack!=null) unregisterBack.run();
         generation++; worker.shutdown(); super.onDestroy();
     }
-    @Override public void onBackPressed() {
+    // At home let Android perform the system Back gesture. Intercept only inside a flow.
+    private void syncBackNavigation() {
+        if(Build.VERSION.SDK_INT<33) return;
+        boolean intercept=screen!=HOME || blocker!=null;
+        if(intercept && unregisterBack==null) {
+            android.window.OnBackInvokedCallback cb=this::navigateBack;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,cb);
+            unregisterBack=()->getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(cb);
+        } else if(!intercept && unregisterBack!=null) {
+            unregisterBack.run(); unregisterBack=null;
+        }
+    }
+    @Override public void onBackPressed() { navigateBack(); }
+    private void navigateBack() {
         if(blocker!=null) return;
         if(screen==HOME) super.onBackPressed();
-        else if(screen==REVIEW) home();
+        else if(screen==REVIEW || screen==SEARCH) home();
         else review();
     }
     private void cleanUnused() {
@@ -88,91 +107,176 @@ public final class MainActivity extends Screen {
             .putString("recent",History.encode(recent)).apply();
     }
     private void go(int next,int side) {
-        screen=next; generation++; clear(side);
+        if(screen==SEARCH) getSystemService(android.view.inputmethod.InputMethodManager.class)
+                .hideSoftInputFromWindow(root.getWindowToken(),0);
+        screen=next; generation++; clear(side); syncBackNavigation();
     }
     private String count(int n) { return n+(n==1?" page":" pages"); }
     private String stamp(long millis,String format) {
         return new SimpleDateFormat(format,Locale.ENGLISH).format(new Date(millis));
     }
+    private void privacyPolicy() {
+        StringBuilder body=new StringBuilder();
+        try(BufferedReader reader=new BufferedReader(new InputStreamReader(
+                getResources().openRawResource(R.raw.privacy),java.nio.charset.StandardCharsets.UTF_8))) {
+            reader.readLine();
+            String line;
+            while((line=reader.readLine())!=null) body.append(line).append('\n');
+        } catch(IOException e) {
+            toast("Couldn’t read the privacy policy. Please reopen PageMint.");
+            return;
+        }
+        info("PageMint privacy policy",body.toString().trim());
+    }
     private void home() {
         go(HOME,20);
         LinearLayout top=row();
-        top.addView(icon(R.drawable.ic_launcher,0),lp(dp(36),dp(36)));
-        gap(top,9);
-        TextView brand=single("PageMint",23,TEXT,true);
-        brand.setLetterSpacing(-.035f);
+        top.addView(icon(R.drawable.ic_launcher,0),lp(dp(38),dp(38)));
+        gap(top,7);
+        TextView brand=title("PageMint",25,TEXT,LEFT);
+        brand.setSingleLine();
+        brand.setAutoSizeTextTypeUniformWithConfiguration(18,25,1,android.util.TypedValue.COMPLEX_UNIT_SP);
         top.addView(brand,grow());
+        top.addView(iconButton(dark?R.drawable.ic_sun:R.drawable.ic_moon,dark?"Use light theme":"Use dark theme",()->{
+            state.edit().putBoolean("dark",!dark).apply();
+            palette(!dark); systemBars(); home();
+        }),lp(dp(48),dp(48)));
+        gap(top,8);
         top.addView(iconButton(R.drawable.ic_info,"How PageMint works",()->info("How PageMint works",
-            "Scan a page with your camera or import photos. Tap a thumbnail to review that page. Crop straightens the four corners, and B&W makes text easier to read.\n\nYour unfinished scan stays on this device until you save or discard it. "
+            "Scan a page with your camera or import photos. Swipe the preview or tap a thumbnail to change pages. Crop straightens the four corners and B&W increases contrast.\n\nYour draft stays on this device until you save or discard it. "
             +(Build.VERSION.SDK_INT>=29?"PDFs go to Downloads → PageMint.":"Choose a local folder when saving a PDF.")
             +" PageMint works offline.")),lp(dp(48),dp(48)));
-        root.addView(top,lp(FULL,dp(72)));
-        boolean empty=recent.isEmpty()&&pages.isEmpty();
-        if(empty) {
-            LinearLayout intro=col();
-            intro.addView(new Space(this),new LinearLayout.LayoutParams(1,0,.28f));
-            intro.addView(new PaperArt(this),new LinearLayout.LayoutParams(FULL,0,1.55f));
-            gap(intro,14);
-            TextView title=label("Scan your first page",27,TEXT,true);
-            title.setLetterSpacing(-.035f);
-            intro.addView(title,lp(FULL,AUTO)); gap(intro,10);
-            TextView sub=label("Take a photo or import pictures.\nReview each page and save one PDF.",15,SUB,false);
-            sub.setLineSpacing(dp(4),1); intro.addView(sub,lp(FULL,AUTO));
-            intro.addView(new Space(this),new LinearLayout.LayoutParams(1,0,.60f));
-            root.addView(intro,fill());
-        } else {
-            ScrollView scroll=new ScrollView(this);
-            LinearLayout list=col();
-            list.setGravity(Gravity.TOP);
-            scroll.addView(list);
-            if(!pages.isEmpty()) {
-                gap(list,14);
-                LinearLayout draft=row(); pad(draft,14,14);
-                draft.setBackground(round(PALE,18,0));
-                ImageView mini=new ImageView(this);
-                draft.addView(mini,lp(dp(48),dp(62))); load(mini,pages.get(current),150);
-                gap(draft,12);
-                LinearLayout detail=col();
-                detail.addView(single("Continue scanning",17,TEXT,true),lp(FULL,AUTO));
-                gap(detail,5); detail.addView(single(count(pages.size())+" in your draft",14,SUB,false),lp(FULL,AUTO));
-                draft.addView(detail,grow()); draft.addView(icon(R.drawable.ic_next,GREEN),lp(dp(22),dp(22)));
-                list.addView(action(draft,"Continue scanning",this::review),lp(FULL,dp(94)));
-            }
-            gap(list,24);
-            TextView t=single("Recent PDFs",23,TEXT,true);
-            t.setLetterSpacing(-.03f);
-            list.addView(t,lp(FULL,AUTO)); gap(list,14);
-            if(recent.isEmpty()) list.addView(single("Your saved PDFs will appear here.",14,SUB,false),lp(FULL,AUTO));
-            for(History h:recent) {
-                LinearLayout item=row(); pad(item,12,0);
-                item.setBackground(round(WHITE,16,BORDER));
-                ImageView file=icon(R.drawable.ic_file,GREEN); pad(file,10,10);
-                file.setBackground(round(PALE,12,0)); item.addView(file,lp(dp(44),dp(44)));
-                gap(item,12);
-                LinearLayout detail=col();
-                detail.addView(single(h.name,16,TEXT,true),lp(FULL,AUTO));
-                gap(detail,5);
-                detail.addView(single(count(h.count)+"   ·   "+stamp(h.time,"d MMM, h:mm a"),13,SUB,false),lp(FULL,AUTO));
-                item.addView(detail,grow());
-                item.addView(icon(R.drawable.ic_next,SUB),lp(dp(20),dp(20)));
-                list.addView(action(item,h.name,()->savedOptions(h,false)),lp(FULL,dp(76)));
-                gap(list,10);
-            }
-            root.addView(scroll,fill());
+        root.addView(top,lp(FULL,dp(80)));
+        ScrollView scroll=new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setFillViewport(true);
+        LinearLayout list=col(); list.setGravity(Gravity.TOP);
+        scroll.addView(list); gap(list,6);
+        scanCard(list);
+        gap(list,12);
+        boolean draft=!pages.isEmpty();
+        LinearLayout item=row(); pad(item,15,0);
+        item.setBackground(round(SURFACE,21,BORDER));
+        ImageView photo=icon(R.drawable.ic_photo,dark?0xffc2b5ff:0xff6755b9);
+        pad(photo,11,11); photo.setBackground(round(dark?0xff393254:0xffefecff,15,0));
+        item.addView(photo,lp(dp(46),dp(46))); gap(item,13);
+        LinearLayout detail=col();
+        detail.addView(single("Import photos",17,TEXT,true),lp(FULL,AUTO)); gap(detail,4);
+        detail.addView(single(draft?"Add photos to your draft":"Choose one or more images",13,SUB,false),lp(FULL,AUTO));
+        item.addView(detail,grow()); item.addView(icon(R.drawable.ic_next,SUB),lp(dp(20),dp(20)));
+        list.addView(action(item,"Import photos",()->pick(-1)),lp(FULL,dp(78)));
+        gap(list,22);
+        LinearLayout section=row();
+        section.addView(title("Recent PDFs",21,TEXT,LEFT),grow());
+        if(!recent.isEmpty()) {
+            section.addView(iconButton(R.drawable.ic_search,"Search PDFs",this::search),lp(dp(48),dp(48)));
         }
-        gap(root,12);
-        if(pages.isEmpty()) {
-            root.addView(button("Scan a page",R.drawable.ic_camera,true,()->capture(-1)),lp(FULL,dp(56)));
-            gap(root,10);
-            root.addView(button("Import photos",R.drawable.ic_photo,false,()->pick(-1)),lp(FULL,dp(54)));
+        list.addView(section,lp(FULL,dp(recent.isEmpty()?36:50)));
+        if(recent.isEmpty()) {
+            LinearLayout empty=col();
+            gap(empty,12);
+            empty.addView(new PaperArt(this,true),lp(dp(144),dp(92))); gap(empty,12);
+            empty.addView(label("No PDFs yet",17,TEXT,true),lp(FULL,AUTO)); gap(empty,6);
+            empty.addView(label("Your saved scans will appear here.",14,SUB,false),lp(FULL,AUTO));
+            gap(empty,18);
+            list.addView(empty,new LinearLayout.LayoutParams(FULL,AUTO,1f));
         } else {
-            root.addView(button("Add to draft",R.drawable.ic_add,true,()->choose(-1)),lp(FULL,dp(56)));
+            gap(list,9);
+            for(History h:recent) addHistory(list,h);
         }
-        gap(root,14);
+        root.addView(scroll,fill());
         LinearLayout privacy=row();
-        privacy.addView(icon(R.drawable.ic_lock,SUB),lp(dp(14),dp(14))); gap(privacy,6);
-        privacy.addView(label("Saved on this device",13,SUB,false),lp(AUTO,AUTO));
-        root.addView(privacy,lp(FULL,dp(22))); gap(root,14);
+        privacy.addView(icon(R.drawable.ic_lock,SUB),lp(dp(15),dp(15))); gap(privacy,6);
+        privacy.addView(label("On this device  ·  ",13,SUB,false),lp(AUTO,AUTO));
+        privacy.addView(label("Privacy policy",13,GREEN,true),lp(AUTO,AUTO));
+        root.addView(action(privacy,"Read the privacy policy",this::privacyPolicy),lp(FULL,dp(50)));
+    }
+    private void scanCard(LinearLayout list) {
+        boolean draft=!pages.isEmpty();
+        LinearLayout card=row();
+        android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable(
+            android.graphics.drawable.GradientDrawable.Orientation.TL_BR,new int[]{0xff103a37,0xff075348,0xff08765e});
+        bg.setCornerRadius(dp(26)); card.setBackground(bg);
+        int inset=getResources().getConfiguration().screenWidthDp<355?15:22;
+        card.setPadding(dp(inset),dp(24),dp(8),dp(24));
+        LinearLayout left=col(); left.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+        TextView headline=title(draft?"Your draft":"Scan to PDF",27,WHITE,LEFT);
+        headline.setSingleLine();
+        headline.setAutoSizeTextTypeUniformWithConfiguration(18,27,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+        left.addView(headline,lp(FULL,dp(36)));
+        gap(left,5);
+        TextView sub=label(draft?count(pages.size())+" · In progress":"Turn paper into a\nPDF with your camera.",14,0xffd0eee5,false);
+        sub.setLineSpacing(dp(3),1); sub.setGravity(LEFT);
+        left.addView(sub,lp(FULL,AUTO)); gap(left,22);
+        LinearLayout scan=row(); scan.setBackground(round(MINT,26,0)); pad(scan,10,0);
+        scan.addView(icon(draft?R.drawable.ic_next:R.drawable.ic_camera,PINE),lp(dp(21),dp(21)));
+        gap(scan,7);
+        TextView text=label(draft?"Continue":"Scan now",16,PINE,true);
+        text.setSingleLine(); text.setAutoSizeTextTypeUniformWithConfiguration(12,16,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+        scan.addView(text,lp(AUTO,dp(30)));
+        left.addView(scan,lp(dp(140),dp(49)));
+        card.addView(left,new LinearLayout.LayoutParams(0,AUTO,.53f));
+        View art;
+        if(draft) {
+            ImageView mini=new ImageView(this);
+            mini.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            mini.setRotation(5f); pad(mini,10,8);
+            load(mini,pages.get(current),320); art=mini;
+        } else art=new PaperArt(this,false);
+        card.addView(art,new LinearLayout.LayoutParams(0,dp(160),.47f));
+        list.addView(action(card,draft?"Continue scanning":"Scan now",()->{
+            if(draft) review(); else capture(-1);
+        }),lp(FULL,AUTO));
+        if(draft) {
+            gap(list,12);
+            list.addView(button("Add to draft",R.drawable.ic_camera,true,()->capture(-1)),lp(FULL,dp(54)));
+        }
+    }
+    private void addHistory(LinearLayout list,History h) {
+        LinearLayout item=row(); pad(item,14,0);
+        item.setBackground(round(SURFACE,19,BORDER));
+        ImageView file=icon(R.drawable.ic_file,GREEN); pad(file,10,10);
+        file.setBackground(round(PALE,13,0)); item.addView(file,lp(dp(44),dp(44)));
+        gap(item,12);
+        LinearLayout detail=col();
+        detail.addView(single(h.name,16,TEXT,true),lp(FULL,AUTO));
+        gap(detail,5);
+        detail.addView(single(count(h.count)+"   ·   "+stamp(h.time,"d MMM, h:mm a"),13,SUB,false),lp(FULL,AUTO));
+        item.addView(detail,grow()); item.addView(icon(R.drawable.ic_dots,SUB),lp(dp(22),dp(22)));
+        list.addView(action(item,h.name,()->savedOptions(h,false)),lp(FULL,dp(76)));
+        gap(list,10);
+    }
+    private void search() {
+        go(SEARCH,20);
+        LinearLayout bar=row();
+        bar.addView(iconButton(R.drawable.ic_back,"Back",this::home),lp(dp(48),dp(48))); gap(bar,10);
+        EditText field=new EditText(this); field.setSingleLine();
+        field.setTag("pdf-query"); field.setHint("Search recent PDFs"); field.setTextSize(16);
+        field.setBackground(round(SURFACE,26,BORDER)); pad(field,16,0);
+        field.setTextColor(TEXT); field.setHintTextColor(SUB);
+        bar.addView(field,new LinearLayout.LayoutParams(0,dp(50),1f));
+        root.addView(bar,lp(FULL,dp(82)));
+        ScrollView scroll=new ScrollView(this);
+        LinearLayout results=col(); scroll.addView(results); root.addView(scroll,fill());
+        field.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s,int start,int length,int after) {}
+            public void onTextChanged(CharSequence s,int start,int before,int count) {}
+            public void afterTextChanged(Editable s) {
+                String query=s.toString().trim().toLowerCase(Locale.ROOT);
+                results.removeAllViews();
+                for(History h:recent) if(h.name.toLowerCase(Locale.ROOT).contains(query)) addHistory(results,h);
+                if(results.getChildCount()==0) results.addView(label("No matching PDFs",16,SUB,false),lp(FULL,dp(90)));
+                scroll.scrollTo(0,0);
+            }
+        });
+        field.setText("");
+        field.setFocusableInTouchMode(true);
+        field.post(()->{
+            if(screen!=SEARCH || !field.isAttachedToWindow()) return;
+            field.requestFocus();
+            getSystemService(android.view.inputmethod.InputMethodManager.class)
+                    .showSoftInput(field,android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+        });
     }
     private void load(ImageView view,Page p,int max) {
         boolean thumb=max<=160;
@@ -195,19 +299,35 @@ public final class MainActivity extends Screen {
     }
     private void review() {
         if(pages.isEmpty()) { home(); return; }
-        go(REVIEW,12);
+        go(REVIEW,16);
         Page p=pages.get(current);
         header("Review pages",this::home,R.drawable.ic_dots,"Page options",this::options);
-        FrameLayout preview=new FrameLayout(this);
-        preview.setBackground(round(0xffe6ece7,18,0));
-        ImageView photo=new ImageView(this); pad(photo,14,14); photo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        FrameLayout preview=new FrameLayout(this) {
+            float startX,startY;
+            @Override public boolean onTouchEvent(MotionEvent e) {
+                if(e.getActionMasked()==MotionEvent.ACTION_DOWN) { startX=e.getX(); startY=e.getY(); }
+                if(e.getActionMasked()==MotionEvent.ACTION_UP) {
+                    float distance=e.getX()-startX;
+                    if(Math.abs(distance)>dp(46) && Math.abs(distance)>1.5f*Math.abs(e.getY()-startY)) {
+                        setPressed(false);
+                        selectPage(current+(distance<0?1:-1)); return true;
+                    }
+                }
+                return super.onTouchEvent(e);
+            }
+            @Override public boolean performClick() { return super.performClick(); }
+        };
+        gap(root,5);
+        preview.setBackground(round(BOARD,24,0));
+        preview.setClipToOutline(true);
+        ImageView photo=new ImageView(this); pad(photo,18,18); photo.setScaleType(ImageView.ScaleType.FIT_CENTER);
         preview.addView(photo,box(FULL,FULL,CENTER)); load(photo,p,1350);
-        TextView position=label((current+1)+" / "+pages.size(),13,WHITE,true);
-        position.setBackground(round(0xc91b3933,12,0)); pad(position,10,5);
+        TextView position=label((current+1)+"  /  "+pages.size(),13,WHITE,true);
+        position.setBackground(round(0xdd142e2c,20,0)); pad(position,12,7);
         FrameLayout.LayoutParams pos=box(AUTO,AUTO,Gravity.BOTTOM|Gravity.START);
         pos.setMargins(dp(10),0,0,dp(10)); preview.addView(position,pos);
         ImageView expand=icon(R.drawable.ic_expand,WHITE); pad(expand,9,9);
-        expand.setBackground(round(0xc91b3933,12,0));
+        expand.setBackground(round(0xdd142e2c,20,0));
         FrameLayout.LayoutParams exp=box(dp(36),dp(36),Gravity.BOTTOM|Gravity.END);
         exp.setMargins(0,0,dp(10),dp(10)); preview.addView(expand,exp);
         root.addView(action(preview,"Zoom page "+(current+1),this::zoom),fill());
@@ -219,14 +339,16 @@ public final class MainActivity extends Screen {
             int index=i;
             if(i>0) gap(strip,8);
             FrameLayout tile=new FrameLayout(this);
-            tile.setBackground(round(i==current?PALE:WHITE,11,i==current?GREEN:BORDER));
+            android.graphics.drawable.GradientDrawable edge=round(i==current?PALE:SURFACE,12,BORDER);
+            if(i==current) edge.setStroke(dp(2.5f),GREEN);
+            tile.setBackground(edge);
             ImageView img=new ImageView(this); pad(img,5,5); img.setScaleType(ImageView.ScaleType.FIT_CENTER);
             tile.addView(img,box(FULL,FULL,CENTER)); load(img,pages.get(i),150);
-            TextView num=label(""+(i+1),11,WHITE,true);
-            num.setBackground(round(i==current?GREEN:0xc02f4741,6,0)); pad(num,4,2);
+            TextView num=label(""+(i+1),11,i==current?ON_PRIMARY:WHITE,true);
+            num.setBackground(round(i==current?PRIMARY:0xd52f4741,6,0)); pad(num,4,2);
             FrameLayout.LayoutParams idx=box(AUTO,AUTO,Gravity.BOTTOM|Gravity.START);
             idx.setMargins(dp(3),0,0,dp(3)); tile.addView(num,idx);
-            action(tile,"Page "+(i+1),()->{ current=index; persist(); review(); });
+            action(tile,"Page "+(i+1),()->selectPage(index));
             tile.setSelected(i==current);
             strip.addView(tile,lp(dp(54),dp(70)));
             if(i==current) scroller.post(()->scroller.scrollTo(tile.getLeft()-scroller.getWidth()/2+tile.getWidth()/2,0));
@@ -235,22 +357,28 @@ public final class MainActivity extends Screen {
         ImageView add=icon(R.drawable.ic_add,GREEN); add.setBackground(round(PALE,11,0)); pad(add,14,16);
         strip.addView(action(add,"Add another page",()->choose(-1)),lp(dp(54),dp(70)));
         root.addView(scroller,lp(FULL,dp(72)));
-        gap(root,6);
+        gap(root,12);
         LinearLayout toolbar=row();
+        toolbar.setBackground(round(SURFACE,22,BORDER)); pad(toolbar,3,3);
         toolbar.addView(tool("Retake",R.drawable.ic_camera,TEXT,()->capture(current)),grow());
         toolbar.addView(tool("Crop",R.drawable.ic_crop,TEXT,this::crop),grow());
         toolbar.addView(tool("Rotate",R.drawable.ic_rotate,TEXT,()->edit(p.rotate())),grow());
         LinearLayout ink=tool(p.ink?"Color":"B&W",R.drawable.ic_ink,p.ink?GREEN:TEXT,()->edit(p.filter()));
+        if(p.ink) ink.setBackground(round(PALE,17,0));
         toolbar.addView(ink,grow());
         toolbar.addView(tool("Delete",R.drawable.ic_trash,RED,this::delete),grow());
-        root.addView(toolbar,lp(FULL,dp(70))); gap(root,10);
+        root.addView(toolbar,lp(FULL,dp(72))); gap(root,14);
         LinearLayout controls=row();
         controls.addView(button("Add page",R.drawable.ic_add,false,()->choose(-1)),grow()); gap(controls,10);
         controls.addView(button("Save PDF",R.drawable.ic_save,true,this::namePdf),grow());
         root.addView(controls,lp(FULL,dp(54))); gap(root,16);
     }
+    private void selectPage(int index) {
+        if(index<0 || index>=pages.size() || index==current) return;
+        current=index; persist(); review();
+    }
     private void zoom() {
-        go(ZOOM,8);
+        go(ZOOM,16);
         header("Page "+(current+1),this::review,R.drawable.ic_close,"Close",this::review);
         ZoomView big=new ZoomView(this);
         root.addView(big,fill()); load(big,pages.get(current),2200);
@@ -262,12 +390,13 @@ public final class MainActivity extends Screen {
     private void crop() {
         Page p=pages.get(current);
         task("Opening photo…",()->Scans.source(this,p,1500),b->{
-            go(CROP,10);
+            go(CROP,16);
             CropView editor=new CropView(this,b,p.corners);
             header("Adjust corners",this::review,R.drawable.ic_undo,"Reset crop",()->{
                 editor.corners=Page.full(); editor.invalidate();
             });
             root.addView(label("Drag the handles to the edges of the paper.",14,SUB,false),lp(FULL,dp(44)));
+            editor.setBackground(round(BOARD,22,0));
             root.addView(editor,fill());
             gap(root,12);
             LinearLayout controls=row();
@@ -281,7 +410,7 @@ public final class MainActivity extends Screen {
     }
     private void options() {
         String[] choices={"Replace from photos","Move earlier","Move later","Reset edits","Discard draft"};
-        new AlertDialog.Builder(this).setTitle("Page "+(current+1)).setItems(choices,(dialog,i)->{
+        present(dialog().setTitle("Page "+(current+1)).setItems(choices,(dialog,i)->{
             if(i==0) pick(current);
             if(i==1 || i==2) {
                 int to=current+(i==1?-1:1);
@@ -292,7 +421,7 @@ public final class MainActivity extends Screen {
             if(i==4) confirm("Discard this draft?","All "+count(pages.size())+" will be removed. Saved PDFs stay on your device.","Discard",()->{
                 pages.clear(); current=0; thumbs.clear(); persist(); cleanUnused(); home();
             });
-        }).show();
+        }));
     }
     private void delete() {
         confirm("Delete page "+(current+1)+"?","This removes the page from your draft. Original gallery photos are kept.","Delete",()->{
@@ -302,8 +431,8 @@ public final class MainActivity extends Screen {
         });
     }
     private void choose(int target) {
-        new AlertDialog.Builder(this).setTitle("Add pages")
-            .setItems(new String[]{"Use camera","Import photos"},(d,i)->{ if(i==0) capture(target); else pick(target); }).show();
+        present(dialog().setTitle("Add pages")
+            .setItems(new String[]{"Use camera","Import photos"},(d,i)->{ if(i==0) capture(target); else pick(target); }));
     }
     private void capture(int target) {
         replace=target;
@@ -318,9 +447,9 @@ public final class MainActivity extends Screen {
             startActivityForResult(camera,CAMERA);
         } catch(IOException|RuntimeException e) {
             clearCamera(pending); pending=null;
-            new AlertDialog.Builder(this).setTitle("Camera unavailable")
+            present(dialog().setTitle("Camera unavailable")
                 .setMessage("You can choose an existing picture instead.")
-                .setPositiveButton("Import",(d,i)->pick(target)).setNegativeButton("Cancel",null).show();
+                .setPositiveButton("Import",(d,i)->pick(target)).setNegativeButton("Cancel",null));
         }
     }
     private void clearCamera(String name) {
@@ -390,21 +519,21 @@ public final class MainActivity extends Screen {
     private <T> void task(String message,Callable<T> job,Consumer<T> done) {
         if(blocker!=null) return;
         LinearLayout cover=col();
-        cover.setClickable(true); cover.setFocusable(true); cover.setBackgroundColor(0xeef7f8f5);
+        cover.setClickable(true); cover.setFocusable(true); cover.setBackgroundColor((BG&0x00ffffff)|0xf2000000);
         cover.addView(new ProgressBar(this),lp(dp(42),dp(42))); gap(cover,14);
         cover.addView(label(message,16,TEXT,true),lp(FULL,AUTO));
-        blocker=cover; frame.addView(cover,box(FULL,FULL,CENTER));
+        blocker=cover; syncBackNavigation(); frame.addView(cover,box(FULL,FULL,CENTER));
         worker.execute(()->{
             try {
                 T result=job.call();
                 runOnUiThread(()->{
                     if(isDestroyed()) return;
-                    frame.removeView(cover); blocker=null; done.accept(result);
+                    frame.removeView(cover); blocker=null; syncBackNavigation(); done.accept(result);
                 });
             } catch(Exception|OutOfMemoryError e) {
                 runOnUiThread(()->{
                     if(isDestroyed()) return;
-                    frame.removeView(cover); blocker=null;
+                    frame.removeView(cover); blocker=null; syncBackNavigation();
                     info("Couldn’t finish","Your existing pages are unchanged. Check the available storage and try again.");
                 });
             }
@@ -416,13 +545,14 @@ public final class MainActivity extends Screen {
         input.setSingleLine(); input.setSelectAllOnFocus(true);
         input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(80)});
         input.setText(getString(R.string.scan_name,stamp(System.currentTimeMillis(),"yyyy-MM-dd HH.mm.ss")));
-        input.setTextSize(17); input.setTextColor(TEXT);
+        input.setTextSize(16); input.setTextColor(TEXT); input.setHintTextColor(SUB);
+        input.setBackground(round(BG,14,BORDER)); pad(input,12,0);
         input.setHint("Document name");
         body.addView(input,lp(FULL,dp(54))); gap(body,6);
         TextView meta=label(count(pages.size())+"  ·  "+(Build.VERSION.SDK_INT>=29?"Downloads / PageMint":"Choose a folder next"),14,SUB,false);
         meta.setGravity(LEFT); body.addView(meta,lp(FULL,AUTO));
-        AlertDialog dlg=new AlertDialog.Builder(this).setTitle("Save PDF").setView(body)
-            .setPositiveButton("Save",null).setNegativeButton("Cancel",null).show();
+        AlertDialog dlg=present(dialog().setTitle("Save PDF").setView(body)
+            .setPositiveButton("Save",null).setNegativeButton("Cancel",null));
         dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             String base=input.getText().toString().trim().replaceFirst("(?i)\\.pdf$","").trim();
             if(base.isEmpty() || base.startsWith(".") || base.matches(".*[\\\\/:*?\"<>|\\p{Cntrl}].*")) {
@@ -445,7 +575,7 @@ public final class MainActivity extends Screen {
             Uri result=Scans.save(this,batch,exportName,destination);
             return new History(result,Scans.displayName(this,result,exportName),batch.size(),System.currentTimeMillis());
         },h->{
-            recent.add(0,h);
+            recent.add(0,h); if(recent.size()>40) recent.remove(recent.size()-1);
             pages.clear(); current=0; thumbs.clear(); persist(); cleanUnused(); home();
             savedOptions(h,true);
         });
@@ -459,7 +589,7 @@ public final class MainActivity extends Screen {
         }
         TextView meta=label(count(h.count)+"  ·  "+location,14,SUB,false);
         meta.setGravity(LEFT); content.addView(meta,lp(FULL,AUTO)); gap(content,18);
-        AlertDialog dlg=new AlertDialog.Builder(this).setTitle(fresh?"PDF saved":h.name)
+        AlertDialog dlg=dialog().setTitle(fresh?"PDF saved":h.name)
                 .setView(content).setNegativeButton(fresh?"Done":"Close",null).create();
         LinearLayout actions=row();
         actions.addView(button("Open",R.drawable.ic_file,true,()->{ dlg.dismiss(); launch(h,false); }),grow());
@@ -467,7 +597,7 @@ public final class MainActivity extends Screen {
         actions.addView(button("Share",R.drawable.ic_share,false,()->{ dlg.dismiss(); launch(h,true); }),grow());
         content.addView(actions,lp(FULL,dp(50)));
         if(!fresh) dlg.setButton(AlertDialog.BUTTON_NEUTRAL,"Remove from list",(d,i)->{ recent.remove(h); persist(); home(); });
-        dlg.show();
+        present(dlg);
     }
     private void launch(History h,boolean share) {
         try(android.os.ParcelFileDescriptor p=getContentResolver().openFileDescriptor(h.uri,"r")) {
