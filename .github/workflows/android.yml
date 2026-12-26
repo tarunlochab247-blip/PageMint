@@ -13,13 +13,18 @@ jobs:
           java-version: '17'
       - name: Check PDF generation
         run: bash tests/run.sh
-      - name: Install the Android 35 SDK and build tools
+      - name: Install the Android 36 SDK and build tools
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"
       - name: Build the app, check lint and compile device tests
-        run: bash gradlew assembleDebug lintDebug assembleDebugAndroidTest
+        run: bash gradlew assembleDebug lintDebug assembleDebugAndroidTest bundleRelease
       - uses: actions/upload-artifact@v6
         with:
           name: PageMint-Android
           path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: PageMint-Play-unsigned
+          path: app/build/outputs/bundle/release/app-release.aab
           if-no-files-found: error
