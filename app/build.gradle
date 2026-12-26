@@ -2,14 +2,25 @@ plugins { id 'com.android.application' }
 
 android {
     namespace 'in.pagemint.scan'
-    compileSdk 35
+    compileSdk 36
     defaultConfig {
         applicationId 'in.pagemint.scan'
+        manifestPlaceholders = [launcherName: '@string/app_name']
         minSdk 26
-        targetSdk 35
-        versionCode 1
-        versionName '1.0'
+        targetSdk 36
+        versionCode 3
+        versionName '2.0'
         testInstrumentationRunner "in.pagemint.scan.ScannerChecks"
+    }
+    buildFeatures { buildConfig true }
+    // Preview installs alongside the production app, with its own draft and history.
+    buildTypes {
+        preview {
+            initWith release
+            applicationIdSuffix '.preview'
+            versionNameSuffix '-preview'
+            manifestPlaceholders = [launcherName: 'PageMint Preview']
+        }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_1_8
