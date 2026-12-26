@@ -111,6 +111,21 @@ public final class ScannerChecks extends Instrumentation {
             b[0].compress(Bitmap.CompressFormat.PNG,100,out); b[0].recycle();
         } catch(IOException e) { throw new RuntimeException(e); }
     }
+    private void swipePreview(int page,boolean next) {
+        runOnMainSync(()->{
+            View view=find(activity.root,"Zoom page "+page);
+            expect(view!=null,"Missing page preview");
+            long time=SystemClock.uptimeMillis();
+            for(int i=0;i<3;i++) {
+                int type=i==0?MotionEvent.ACTION_DOWN:i==1?MotionEvent.ACTION_MOVE:MotionEvent.ACTION_UP;
+                float x=view.getWidth()*(.5f+(next?1-i:i-1)*.28f);
+                MotionEvent e=MotionEvent.obtain(time,time+i*80,type,x,view.getHeight()*.5f,0);
+                view.dispatchTouchEvent(e); e.recycle();
+            }
+        });
+        waitForIdleSync();
+        expect(prefs.getInt("index",-1)==(next?page:page-2),"Swipe changed to wrong page");
+    }
     private void exercise() throws Exception {
         Context c=getTargetContext();
         prefs=c.getSharedPreferences("scanner",Context.MODE_PRIVATE);
@@ -126,8 +141,14 @@ public final class ScannerChecks extends Instrumentation {
             }
         });
         activity=(MainActivity)startActivitySync(new Intent(c,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        if(activity.dark) tap("Use light theme");
         screenshot("home");
-        tap("Scan a page");
+        tap("Use dark theme"); screenshot("night");
+        expect(activity.dark && prefs.getBoolean("dark",false),"Dark theme did not persist");
+        tap("Use light theme");
+        tap("Read the privacy policy"); positive();
+        trace("Checked appearance toggle and offline privacy policy");
+        tap("Scan now");
         until(()->size()==1,"camera");
         String first=draft();
         cancel=true; tap("Retake"); waitForIdleSync();
@@ -145,7 +166,9 @@ public final class ScannerChecks extends Instrumentation {
         until(()->size()==3,"multi-select");
         tap("Page 3"); tap("Delete"); positive();
         until(()->size()==2,"delete");
-        tap("Page 1"); tap("Rotate"); tap("B&W");
+        tap("Page 1"); swipePreview(1,true); swipePreview(2,false);
+        tap("Back"); tap("Continue scanning");
+        tap("Rotate"); tap("B&W");
         waitForIdleSync();
         expect(new JSONArray(draft()).getJSONObject(0).getBoolean("ink"),"Filter was not persisted");
         tap("Color"); tap("Rotate"); tap("Rotate"); tap("Rotate");
@@ -179,6 +202,23 @@ public final class ScannerChecks extends Instrumentation {
             }
         }
         trace("Opened two rendered pages in "+h.name);
+        runOnMainSync(()->{
+            for(View v:WindowInspector.getGlobalWindowViews()) {
+                Button dismiss=v.findViewById(android.R.id.button2);
+                if(dismiss!=null && dismiss.isShown()) dismiss.performClick();
+            }
+        });
+        waitForIdleSync(); screenshot("recent");
+        tap("Search PDFs");
+        runOnMainSync(()->{
+            EditText query=activity.root.findViewWithTag("pdf-query");
+            query.setText("unmatched name");
+            expect(find(activity.root,h.name)==null,"Unmatched result stayed visible");
+            query.setText(h.name.toUpperCase(Locale.ROOT));
+            expect(find(activity.root,h.name)!=null,"Case-insensitive lookup failed");
+        });
+        tap("Back");
+        trace("Checked PDF name search");
     }
     @Override public void onStart() {
         Bundle outcome=new Bundle();
